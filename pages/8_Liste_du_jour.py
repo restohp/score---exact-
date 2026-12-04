@@ -35,7 +35,8 @@ st.title("📋 Liste du jour")
 st.caption(
     "Tous les matchs du jour avec, pour chacun, les probabilités 1 / N / 2 issues de la simulation, "
     "le pronostic et le score prévu. Une fois le match joué, le vrai score s'affiche : vert = "
-    "pronostic juste, rouge = raté."
+    "pronostic juste, rouge = raté. Chaque score a aussi une « confiance » (sa probabilité) et "
+    "les 3 scores les plus probables."
 )
 
 DEFAULT_CODES = ["E0", "SP1", "D1", "I1", "F1"]
@@ -55,6 +56,20 @@ def model_for(code, cutoff_key):
 @st.cache_data(ttl=3600, show_spinner=False)
 def upcoming():
     return load_fixtures()
+
+
+def score_conf(m, score):
+    """(probabilité du score prévu, [(score, proba) des 3 plus probables]) d'après la matrice."""
+    M = np.asarray(m, dtype=float)
+    M = M / M.sum()
+    h, a = int(score[0]), int(score[1])
+    conf = float(M[h, a]) if h < M.shape[0] and a < M.shape[1] else float("nan")
+    idx = np.argsort(M, axis=None)[::-1][:3]
+    top3 = []
+    for i in idx:
+        r, c = divmod(int(i), M.shape[1])
+        top3.append((f"{r}-{c}", float(M[r, c])))
+    return conf, top3
 
 
 with st.form("liste"):
@@ -88,6 +103,10 @@ with st.spinner("Simulation des matchs (le premier chargement peut durer 1 à 2 
             for x in r:
                 m = model.score_matrix(x["home"], x["away"])
                 x["sim"] = sc.predict_row(m, n=n_sim, seed=42)
+                try:
+                    x["conf"], x["top3"] = score_conf(m, x["sim"]["score"])
+                except Exception:
+                    x["conf"], x["top3"] = float("nan"), []
             rows += r
         except Exception as exc:
             failed.append(f"{LEAGUES[code]} ({exc})")
@@ -98,8 +117,6 @@ if not rows:
     st.info("Aucun match ce jour-là pour ces championnats. Les matchs à venir ne couvrent "
             "qu'une à deux semaines, et les coupes ne sont pas dans les fichiers gratuits.")
     st.stop()
-
-rows.sort(key=lambda r: (r["ligue"], r["home"]))
 
 CSS = """
 <style>
@@ -117,9 +134,22 @@ CSS = """
 .mrow .sc{font-size:.9rem;margin-top:2px}
 .mrow .od{flex:0 0 46px;text-align:right;font-size:.85rem;opacity:.8}
 .mrow .sub{font-size:.72rem;opacity:.6;margin-top:2px}
+.mrow .sure{color:#22a35a;font-weight:700;opacity:1}
 </style>
 """
 LAB = ("1", "X", "2")
+
+c1, c2 = st.columns(2)
+ordre = c1.radio("Ordre", ["Par championnat", "Par confiance du score"], horizontal=True,
+                 key="lst_ordre")
+seuil = c2.slider("Seuil « score sûr » (probabilité du score, en %)", 8, 20, 14, key="lst_seuil")
+st.caption("Sur 3004 matchs passés (5 grands championnats), les scores annoncés avec une probabilité "
+           "élevée (environ 14 % et plus) sont tombés plus souvent : environ 14 % contre 11 % pour "
+           "l'ensemble. Le gain est réel mais modeste : même là, le score exact rate 8 fois sur 10.")
+
+
+def is_sure(r):
+    return not np.isnan(r["conf"]) and r["conf"] * 100 >= seuil
 
 
 def row_html(r):
@@ -139,10 +169,19 @@ def row_html(r):
     odds = r.get("odds")
     od = f"{odds[pick]:.2f}" if odds else "-"
     extra = f"+2,5 : {s['p_o25']:.0%} · GG : {s['p_gg']:.0%}"
+    if not np.isnan(r["conf"]):
+        star = "★ " if is_sure(r) else ""
+        cl = "sure" if is_sure(r) else ""
+        conf_txt = f'<span class="{cl}">{star}score {r["conf"]:.0%}</span>'
+    else:
+        conf_txt = ""
+    top3 = " · ".join(f"{sc_} ({pp:.0%})" for sc_, pp in r["top3"])
+    top3_txt = f"top 3 : {top3}" if top3 else ""
     return (
         f'<div class="mrow"><div class="tm"><div class="lg">{html.escape(r["ligue"])}</div>'
         f'<div class="nm">{html.escape(r["home"])}</div><div class="nm">{html.escape(r["away"])}</div>'
-        f'<div class="sub">{extra}</div></div>'
+        f'<div class="sub">{extra}</div>'
+        f'<div class="sub">{conf_txt} {html.escape(top3_txt)}</div></div>'
         f'<div class="pr">{pr}</div>'
         f'<div class="bd"><div class="badge {cls}">{LAB[pick]}</div>'
         f'<div class="sc">{score}</div><div class="sub">{sub}</div></div>'
@@ -151,17 +190,33 @@ def row_html(r):
 
 
 statut = st.radio("Afficher", ["Tous", "À venir", "Joués"], horizontal=True, key="lst_statut")
+solo = st.checkbox("Seulement les scores sûrs (★)", value=False, key="lst_solo")
+
+if ordre == "Par confiance du score":
+    rows.sort(key=lambda r: -(r["conf"] if not np.isnan(r["conf"]) else -1))
+else:
+    rows.sort(key=lambda r: (r["ligue"], r["home"]))
+
 shown = [r for r in rows if statut == "Tous" or (statut == "Joués") == (r["hg"] is not None)]
+if solo:
+    shown = [r for r in shown if is_sure(r)]
 
 played = [r for r in rows if r["hg"] is not None]
 if played:
     w = sum(1 for r in played if r["result"] == r["sim"]["pick"])
     st.metric("Pronostics 1/N/2 justes (matchs joués)", f"{w}/{len(played)}",
               f"{w / len(played):.0%}", delta_color="off")
-    st.caption("Sur peu de matchs, ce pourcentage ne prouve rien.")
+    ex = sum(1 for r in played if (r["hg"], r["ag"]) == tuple(r["sim"]["score"]))
+    t3 = sum(1 for r in played if f"{r['hg']}-{r['ag']}" in [s_ for s_, _ in r["top3"]])
+    st.caption(f"Score exact : {ex}/{len(played)} · vrai score dans le top 3 : {t3}/{len(played)}. "
+               "Sur peu de matchs, ces pourcentages ne prouvent rien.")
 
-st.markdown(CSS + "".join(row_html(r) for r in shown), unsafe_allow_html=True)
+if not shown:
+    st.info("Aucun match à afficher avec ces réglages.")
+else:
+    st.markdown(CSS + "".join(row_html(r) for r in shown), unsafe_allow_html=True)
 st.caption("Colonnes : probabilités en % de 1 (domicile), X (nul) et 2 (extérieur), la plus haute en gras ; "
            "pronostic et score prévu (le score le plus fréquent compatible avec le pronostic) ; "
            "cote du marché pour ce pronostic si elle est disponible. "
+           "« score 14 % » = probabilité du score prévu selon le modèle ; ★ = au-dessus du seuil. "
            "Un modèle statistique qui ne bat pas le marché : ce n'est pas un conseil de pari.")
