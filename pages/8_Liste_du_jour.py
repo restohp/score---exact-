@@ -33,13 +33,18 @@ from fixtures import load_fixtures
 
 st.title("📋 Liste du jour")
 st.caption(
-    "Tous les matchs du jour avec, pour chacun, les probabilités 1 / N / 2 issues de la simulation, "
-    "le pronostic et le score prévu. Une fois le match joué, le vrai score s'affiche : vert = "
-    "pronostic juste, rouge = raté. Chaque score a aussi une « confiance » (sa probabilité) et "
-    "les 3 scores les plus probables."
+    "Tous les matchs du jour avec les probabilités 1 / N / 2, le pronostic, le score prévu, sa "
+    "« confiance » (sa probabilité) et les 3 scores les plus probables. Les matchs sont regroupés "
+    "par niveau de confiance. Une fois le match joué, le vrai score s'affiche : vert = pronostic "
+    "juste, rouge = raté."
 )
 
 DEFAULT_CODES = ["E0", "SP1", "D1", "I1", "F1"]
+T_HIGH, T_MID = 0.14, 0.11          # seuils de confiance du score (voir le test sur 3004 matchs)
+LEVELS = ["Fort", "Moyen", "Faible"]
+LEVEL_HELP = {"Fort": f"score prévu à {T_HIGH:.0%} ou plus",
+              "Moyen": f"score prévu entre {T_MID:.0%} et {T_HIGH:.0%}",
+              "Faible": f"score prévu sous {T_MID:.0%}"}
 today = pd.Timestamp.today().normalize()
 
 
@@ -70,6 +75,16 @@ def score_conf(m, score):
         r, c = divmod(int(i), M.shape[1])
         top3.append((f"{r}-{c}", float(M[r, c])))
     return conf, top3
+
+
+def level_of(conf):
+    if conf is None or np.isnan(conf):
+        return "Faible"
+    if conf >= T_HIGH:
+        return "Fort"
+    if conf >= T_MID:
+        return "Moyen"
+    return "Faible"
 
 
 with st.form("liste"):
@@ -107,6 +122,7 @@ with st.spinner("Simulation des matchs (le premier chargement peut durer 1 à 2 
                     x["conf"], x["top3"] = score_conf(m, x["sim"]["score"])
                 except Exception:
                     x["conf"], x["top3"] = float("nan"), []
+                x["level"] = level_of(x["conf"])
             rows += r
         except Exception as exc:
             failed.append(f"{LEAGUES[code]} ({exc})")
@@ -135,21 +151,11 @@ CSS = """
 .mrow .od{flex:0 0 46px;text-align:right;font-size:.85rem;opacity:.8}
 .mrow .sub{font-size:.72rem;opacity:.6;margin-top:2px}
 .mrow .sure{color:#22a35a;font-weight:700;opacity:1}
+.mrow .mid{color:#c98a00;font-weight:700;opacity:1}
 </style>
 """
 LAB = ("1", "X", "2")
-
-c1, c2 = st.columns(2)
-ordre = c1.radio("Ordre", ["Par championnat", "Par confiance du score"], horizontal=True,
-                 key="lst_ordre")
-seuil = c2.slider("Seuil « score sûr » (probabilité du score, en %)", 8, 20, 14, key="lst_seuil")
-st.caption("Sur 3004 matchs passés (5 grands championnats), les scores annoncés avec une probabilité "
-           "élevée (environ 14 % et plus) sont tombés plus souvent : environ 14 % contre 11 % pour "
-           "l'ensemble. Le gain est réel mais modeste : même là, le score exact rate 8 fois sur 10.")
-
-
-def is_sure(r):
-    return not np.isnan(r["conf"]) and r["conf"] * 100 >= seuil
+st.markdown(CSS, unsafe_allow_html=True)
 
 
 def row_html(r):
@@ -170,8 +176,8 @@ def row_html(r):
     od = f"{odds[pick]:.2f}" if odds else "-"
     extra = f"+2,5 : {s['p_o25']:.0%} · GG : {s['p_gg']:.0%}"
     if not np.isnan(r["conf"]):
-        star = "★ " if is_sure(r) else ""
-        cl = "sure" if is_sure(r) else ""
+        star = {"Fort": "★ ", "Moyen": "☆ ", "Faible": ""}[r["level"]]
+        cl = {"Fort": "sure", "Moyen": "mid", "Faible": ""}[r["level"]]
         conf_txt = f'<span class="{cl}">{star}score {r["conf"]:.0%}</span>'
     else:
         conf_txt = ""
@@ -189,34 +195,114 @@ def row_html(r):
     )
 
 
-statut = st.radio("Afficher", ["Tous", "À venir", "Joués"], horizontal=True, key="lst_statut")
-solo = st.checkbox("Seulement les scores sûrs (★)", value=False, key="lst_solo")
+def is_played(r):
+    return r["hg"] is not None
 
-if ordre == "Par confiance du score":
-    rows.sort(key=lambda r: -(r["conf"] if not np.isnan(r["conf"]) else -1))
-else:
-    rows.sort(key=lambda r: (r["ligue"], r["home"]))
 
-shown = [r for r in rows if statut == "Tous" or (statut == "Joués") == (r["hg"] is not None)]
-if solo:
-    shown = [r for r in shown if is_sure(r)]
+def exact_ok(r):
+    return is_played(r) and (int(r["hg"]), int(r["ag"])) == (int(r["sim"]["score"][0]), int(r["sim"]["score"][1]))
 
-played = [r for r in rows if r["hg"] is not None]
+
+def top3_ok(r):
+    return is_played(r) and f"{int(r['hg'])}-{int(r['ag'])}" in [s_ for s_, _ in r["top3"]]
+
+
+def res_ok(r):
+    return is_played(r) and r["result"] == r["sim"]["pick"]
+
+
+# ---------------------------------------------------------------- filtres
+st.subheader("Filtres")
+f1, f2 = st.columns(2)
+statut = f1.radio("Afficher", ["Tous", "À venir", "Joués"], horizontal=True, key="lst_statut")
+ordre = f2.radio("Ordre", ["Par niveau de confiance", "Par championnat"], horizontal=True,
+                 key="lst_ordre2")
+niveaux = st.multiselect("Niveaux de confiance à garder", LEVELS, default=LEVELS, key="lst_niv")
+with st.expander("Filtres avancés"):
+    fav_min = st.slider("Probabilité du favori au moins (%)", 0, 80, 0, key="lst_fav")
+    o25_min = st.slider("Probabilité de +2,5 buts au moins (%)", 0, 90, 0, key="lst_o25")
+    gg_min = st.slider("Probabilité de GG au moins (%)", 0, 90, 0, key="lst_gg")
+    ligues_dispo = sorted({r["ligue"] for r in rows})
+    ligues_sel = st.multiselect("Seulement ces championnats", ligues_dispo, default=ligues_dispo,
+                                key="lst_lig")
+
+shown = [r for r in rows
+         if (statut == "Tous" or (statut == "Joués") == is_played(r))
+         and r["level"] in niveaux
+         and max(r["sim"]["p"]) * 100 >= fav_min
+         and r["sim"]["p_o25"] * 100 >= o25_min
+         and r["sim"]["p_gg"] * 100 >= gg_min
+         and r["ligue"] in ligues_sel]
+
+# ---------------------------------------------------------------- bilan des matchs joués
+played = [r for r in rows if is_played(r)]
 if played:
-    w = sum(1 for r in played if r["result"] == r["sim"]["pick"])
-    st.metric("Pronostics 1/N/2 justes (matchs joués)", f"{w}/{len(played)}",
-              f"{w / len(played):.0%}", delta_color="off")
-    ex = sum(1 for r in played if (r["hg"], r["ag"]) == tuple(r["sim"]["score"]))
-    t3 = sum(1 for r in played if f"{r['hg']}-{r['ag']}" in [s_ for s_, _ in r["top3"]])
-    st.caption(f"Score exact : {ex}/{len(played)} · vrai score dans le top 3 : {t3}/{len(played)}. "
-               "Sur peu de matchs, ces pourcentages ne prouvent rien.")
+    st.subheader("Bilan des matchs joués")
+    bil = []
+    for lv in LEVELS:
+        sub_ = [r for r in played if r["level"] == lv]
+        if not sub_:
+            continue
+        n = len(sub_)
+        bil.append({"Niveau": f"{lv} ({LEVEL_HELP[lv]})", "Matchs": n,
+                    "1/N/2 justes": f"{sum(res_ok(r) for r in sub_)}/{n}",
+                    "Scores exacts": f"{sum(exact_ok(r) for r in sub_)}/{n}",
+                    "Vrai score dans le top 3": f"{sum(top3_ok(r) for r in sub_)}/{n}"})
+    n = len(played)
+    bil.append({"Niveau": "Tous", "Matchs": n,
+                "1/N/2 justes": f"{sum(res_ok(r) for r in played)}/{n}",
+                "Scores exacts": f"{sum(exact_ok(r) for r in played)}/{n}",
+                "Vrai score dans le top 3": f"{sum(top3_ok(r) for r in played)}/{n}"})
+    st.dataframe(pd.DataFrame(bil), hide_index=True, use_container_width=True)
+    st.caption("Repères du test sur 3004 matchs passés : score exact environ 11 % (14 % pour les matchs "
+               "les plus sûrs), vrai score dans le top 3 environ 31 %, 1/N/2 juste environ 50 %. "
+               "Sur une seule journée, ces chiffres bougent beaucoup : ne conclus rien avant 100 matchs "
+               "ou plus par niveau.")
 
+# ---------------------------------------------------------------- liste
 if not shown:
     st.info("Aucun match à afficher avec ces réglages.")
+elif ordre == "Par niveau de confiance":
+    for lv in LEVELS:
+        grp = [r for r in shown if r["level"] == lv]
+        if not grp:
+            continue
+        grp.sort(key=lambda r: -(r["conf"] if not np.isnan(r["conf"]) else -1))
+        st.markdown(f"### Niveau {lv} · {len(grp)} match(s)")
+        st.caption(LEVEL_HELP[lv])
+        st.markdown("".join(row_html(r) for r in grp), unsafe_allow_html=True)
 else:
-    st.markdown(CSS + "".join(row_html(r) for r in shown), unsafe_allow_html=True)
+    shown.sort(key=lambda r: (r["ligue"], r["home"]))
+    st.markdown("".join(row_html(r) for r in shown), unsafe_allow_html=True)
+
+# ---------------------------------------------------------------- export
+st.divider()
+export = []
+for r in rows:
+    s = r["sim"]
+    export.append({
+        "date": str(day_ts.date()), "ligue": r["ligue"], "domicile": r["home"], "exterieur": r["away"],
+        "p1": round(float(s["p"][0]), 4), "pN": round(float(s["p"][1]), 4), "p2": round(float(s["p"][2]), 4),
+        "pronostic": LAB[s["pick"]], "score_prevu": f"{s['score'][0]}-{s['score'][1]}",
+        "confiance_score": None if np.isnan(r["conf"]) else round(r["conf"], 4),
+        "niveau": r["level"], "top3": " | ".join(f"{a} ({b:.3f})" for a, b in r["top3"]),
+        "p_plus25": round(float(s["p_o25"]), 4), "p_gg": round(float(s["p_gg"]), 4),
+        "buts_dom": int(r["hg"]) if is_played(r) else None,
+        "buts_ext": int(r["ag"]) if is_played(r) else None,
+        "pronostic_juste": int(res_ok(r)) if is_played(r) else None,
+        "score_exact": int(exact_ok(r)) if is_played(r) else None,
+        "top3_juste": int(top3_ok(r)) if is_played(r) else None,
+    })
+csv_bytes = pd.DataFrame(export).to_csv(index=False).encode("utf-8")
+st.download_button("Télécharger la liste (CSV)", data=csv_bytes,
+                   file_name=f"liste_du_jour_{day_ts:%Y-%m-%d}.csv", mime="text/csv",
+                   use_container_width=True, key="lst_csv")
+st.caption("Le CSV contient tous les matchs du jour (sans tenir compte des filtres), avec les vrais "
+           "scores quand ils sont connus. Garde un fichier par jour : réunis, ils permettent de "
+           "vérifier les niveaux sur beaucoup de matchs.")
+
 st.caption("Colonnes : probabilités en % de 1 (domicile), X (nul) et 2 (extérieur), la plus haute en gras ; "
            "pronostic et score prévu (le score le plus fréquent compatible avec le pronostic) ; "
-           "cote du marché pour ce pronostic si elle est disponible. "
-           "« score 14 % » = probabilité du score prévu selon le modèle ; ★ = au-dessus du seuil. "
+           "cote du marché pour ce pronostic si elle est disponible. « score 14 % » = probabilité du "
+           "score prévu selon le modèle ; ★ = niveau fort, ☆ = niveau moyen. "
            "Un modèle statistique qui ne bat pas le marché : ce n'est pas un conseil de pari.")
