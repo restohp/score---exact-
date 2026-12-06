@@ -3,6 +3,7 @@ import streamlit as st
 
 import calendrier_core as cc
 import pro_core as pc
+import import_core as ic
 import suivi_core as sc
 from dixon_coles import LEAGUES, load_league
 from fixtures import load_fixtures
@@ -58,7 +59,7 @@ st.warning(
     "L'appli n'a pas de disque : si elle redémarre, le suivi en mémoire est perdu. "
     "Après chaque ajout, touche « Télécharger ma sauvegarde » ; au retour, charge-la ici."
 )
-up = st.file_uploader("Charger une sauvegarde (CSV)", type=["csv"], key="suivi_up")
+up = st.file_uploader("Charger une sauvegarde (CSV)", key="suivi_up")
 if up is not None and st.button("Fusionner cette sauvegarde", key="suivi_merge"):
     try:
         st.session_state["suivi_store"], a, u = sc.add_rows(store, sc.from_csv(up.getvalue()))
@@ -119,9 +120,36 @@ if draft:
                 store = st.session_state["suivi_store"]
                 st.success(f"{a} matchs ajoutés, {u} complétés. Pense à télécharger ta sauvegarde.")
 
+# ---------------------------------------------------------------------- import
+st.divider()
+st.subheader("3. Importer les pronostics d'autres applications (CSV)")
+st.caption("Fichier avec les colonnes : date, league, home, away, source, score (une ligne par match et par "
+           "source ; source = forebet, soccervista, scoreanalyse ou betscore). Les noms d'équipes sont "
+           "rapprochés de ceux déjà présents dans ton suivi (même jour, à 1 jour près). Charge d'abord "
+           "les matchs du modèle (partie 2), puis l'import : sinon les matchs arrivent comme « nouveaux ».")
+ext_up = st.file_uploader("Fichier de pronostics externes (CSV)", key="suivi_ext")
+if ext_up is not None and st.button("Importer ce fichier", key="suivi_ext_go", use_container_width=True):
+    try:
+        ext = ic.read_external(ext_up.getvalue())
+        st.session_state["suivi_store"], rep = ic.merge_external(store, ext)
+        store = st.session_state["suivi_store"]
+        ok = sum(r["état"].startswith("rapproché") for r in rep)
+        new = sum(r["état"].startswith("nouveau") for r in rep)
+        ko = len(rep) - ok - new
+        st.success(f"{ok} score(s) rapproché(s), {new} nouveau(x) match(s), {ko} ligne(s) ignorée(s). "
+                   "Pense à télécharger ta sauvegarde.")
+        det = pd.DataFrame(rep)[["date", "home", "away", "source", "score", "état"]]
+        det.columns = ["Date", "Domicile", "Extérieur", "Source", "Score", "Résultat"]
+        st.dataframe(det, hide_index=True, use_container_width=True)
+        if new:
+            st.caption("« Nouveau match » : le nom n'a pas été reconnu. Corrige-le dans « Corriger ou "
+                       "supprimer des lignes » (en bas), sinon le match sera en double.")
+    except Exception as exc:
+        st.error(f"Fichier illisible ({exc}).")
+
 # ---------------------------------------------------------------------- résultats
 st.divider()
-st.subheader("3. Récupérer les vrais scores")
+st.subheader("4. Récupérer les vrais scores")
 pending = store[store["hg"].isna() & (pd.to_datetime(store["date"]) <= today)]
 st.caption(f"{len(pending)} match(s) passé(s) sans résultat.")
 if st.button("Mettre à jour les résultats", use_container_width=True, key="suivi_upd",
@@ -141,7 +169,7 @@ if st.button("Mettre à jour les résultats", use_container_width=True, key="sui
 
 # ---------------------------------------------------------------------- rapport
 st.divider()
-st.subheader("4. Qui a raison ?")
+st.subheader("5. Qui a raison ?")
 main, h2h = sc.report(store)
 if main.empty:
     st.info("Aucun match terminé pour l'instant. Ajoute des pronostics, attends les matchs, "
