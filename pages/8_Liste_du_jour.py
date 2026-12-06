@@ -40,11 +40,14 @@ st.caption(
 )
 
 DEFAULT_CODES = ["E0", "SP1", "D1", "I1", "F1"]
-T_HIGH, T_MID = 0.14, 0.11          # seuils de confiance du score (voir le test sur 3004 matchs)
-LEVELS = ["Fort", "Moyen", "Faible"]
+T_HIGH, T_MID = 0.14, 0.11          # seuils de confiance du score (test sur 3004 matchs)
+MIN_HIST = 10                       # matchs récents minimum par équipe (1 an) pour croire le score
+LEVELS = ["Fort", "Moyen", "Faible", "Peu de données"]
 LEVEL_HELP = {"Fort": f"score prévu à {T_HIGH:.0%} ou plus",
               "Moyen": f"score prévu entre {T_MID:.0%} et {T_HIGH:.0%}",
-              "Faible": f"score prévu sous {T_MID:.0%}"}
+              "Faible": f"score prévu sous {T_MID:.0%}",
+              "Peu de données": f"une équipe a moins de {MIN_HIST} matchs sur l'année : "
+                                "le modèle est trop sûr de lui, score non fiable"}
 today = pd.Timestamp.today().normalize()
 
 
@@ -63,6 +66,12 @@ def upcoming():
     return load_fixtures()
 
 
+def recent_counts(df, day_ts):
+    """Nombre de matchs de chaque équipe sur l'année avant le jour demandé."""
+    w = df[(df["Date"] >= day_ts - pd.Timedelta(days=365)) & (df["Date"] < day_ts)]
+    return pd.concat([w["HomeTeam"], w["AwayTeam"]]).value_counts()
+
+
 def score_conf(m, score):
     """(probabilité du score prévu, [(score, proba) des 3 plus probables]) d'après la matrice."""
     M = np.asarray(m, dtype=float)
@@ -77,7 +86,9 @@ def score_conf(m, score):
     return conf, top3
 
 
-def level_of(conf):
+def level_of(conf, low_hist):
+    if low_hist:
+        return "Peu de données"
     if conf is None or np.isnan(conf):
         return "Faible"
     if conf >= T_HIGH:
@@ -114,6 +125,7 @@ with st.spinner("Simulation des matchs (le premier chargement peut durer 1 à 2 
         try:
             df = history(code)
             model = model_for(code, str(cc.cutoff_for(df, day_ts).date()))
+            cnt = recent_counts(df, day_ts)
             r, _ = cc.collect(code, df, fixtures_df, model, day_ts, day_ts)
             for x in r:
                 m = model.score_matrix(x["home"], x["away"])
@@ -122,7 +134,9 @@ with st.spinner("Simulation des matchs (le premier chargement peut durer 1 à 2 
                     x["conf"], x["top3"] = score_conf(m, x["sim"]["score"])
                 except Exception:
                     x["conf"], x["top3"] = float("nan"), []
-                x["level"] = level_of(x["conf"])
+                x["n_min"] = int(min(cnt.get(x["home"], 0), cnt.get(x["away"], 0)))
+                x["low_hist"] = x["n_min"] < MIN_HIST
+                x["level"] = level_of(x["conf"], x["low_hist"])
             rows += r
         except Exception as exc:
             failed.append(f"{LEAGUES[code]} ({exc})")
@@ -152,6 +166,7 @@ CSS = """
 .mrow .sub{font-size:.72rem;opacity:.6;margin-top:2px}
 .mrow .sure{color:#22a35a;font-weight:700;opacity:1}
 .mrow .mid{color:#c98a00;font-weight:700;opacity:1}
+.mrow .warn{color:#d64545;font-weight:700;opacity:1}
 </style>
 """
 LAB = ("1", "X", "2")
@@ -175,14 +190,18 @@ def row_html(r):
     odds = r.get("odds")
     od = f"{odds[pick]:.2f}" if odds else "-"
     extra = f"+2,5 : {s['p_o25']:.0%} · GG : {s['p_gg']:.0%}"
-    if not np.isnan(r["conf"]):
-        star = {"Fort": "★ ", "Moyen": "☆ ", "Faible": ""}[r["level"]]
-        cl = {"Fort": "sure", "Moyen": "mid", "Faible": ""}[r["level"]]
-        conf_txt = f'<span class="{cl}">{star}score {r["conf"]:.0%}</span>'
+    if r["low_hist"]:
+        conf_txt = f'<span class="warn">⚠ peu de données ({r["n_min"]} matchs) : score non fiable</span>'
+        top3_txt = ""
     else:
-        conf_txt = ""
-    top3 = " · ".join(f"{sc_} ({pp:.0%})" for sc_, pp in r["top3"])
-    top3_txt = f"top 3 : {top3}" if top3 else ""
+        if not np.isnan(r["conf"]):
+            star = {"Fort": "★ ", "Moyen": "☆ ", "Faible": ""}[r["level"]]
+            cl = {"Fort": "sure", "Moyen": "mid", "Faible": ""}[r["level"]]
+            conf_txt = f'<span class="{cl}">{star}score {r["conf"]:.0%}</span>'
+        else:
+            conf_txt = ""
+        top3 = " · ".join(f"{sc_} ({pp:.0%})" for sc_, pp in r["top3"])
+        top3_txt = f"top 3 : {top3}" if top3 else ""
     return (
         f'<div class="mrow"><div class="tm"><div class="lg">{html.escape(r["ligue"])}</div>'
         f'<div class="nm">{html.escape(r["home"])}</div><div class="nm">{html.escape(r["away"])}</div>'
@@ -217,7 +236,8 @@ f1, f2 = st.columns(2)
 statut = f1.radio("Afficher", ["Tous", "À venir", "Joués"], horizontal=True, key="lst_statut")
 ordre = f2.radio("Ordre", ["Par niveau de confiance", "Par championnat"], horizontal=True,
                  key="lst_ordre2")
-niveaux = st.multiselect("Niveaux de confiance à garder", LEVELS, default=LEVELS, key="lst_niv")
+niveaux = st.multiselect("Niveaux de confiance à garder", LEVELS, default=["Fort", "Moyen", "Faible"],
+                         key="lst_niv2")
 with st.expander("Filtres avancés"):
     fav_min = st.slider("Probabilité du favori au moins (%)", 0, 80, 0, key="lst_fav")
     o25_min = st.slider("Probabilité de +2,5 buts au moins (%)", 0, 90, 0, key="lst_o25")
@@ -233,6 +253,13 @@ shown = [r for r in rows
          and r["sim"]["p_o25"] * 100 >= o25_min
          and r["sim"]["p_gg"] * 100 >= gg_min
          and r["ligue"] in ligues_sel]
+
+n_low = sum(1 for r in rows if r["low_hist"])
+if n_low:
+    st.caption(f"{n_low} match(s) du jour mis à part (« Peu de données ») : une équipe a moins de "
+               f"{MIN_HIST} matchs sur l'année, souvent une équipe promue ou relégué. Dans ces cas le "
+               "modèle donne des probabilités de score absurdes (jusqu'à 90 %) ; le score exact n'y est "
+               "pas fiable. Coche « Peu de données » dans les niveaux pour les voir quand même.")
 
 # ---------------------------------------------------------------- bilan des matchs joués
 played = [r for r in rows if is_played(r)]
@@ -285,7 +312,8 @@ for r in rows:
         "p1": round(float(s["p"][0]), 4), "pN": round(float(s["p"][1]), 4), "p2": round(float(s["p"][2]), 4),
         "pronostic": LAB[s["pick"]], "score_prevu": f"{s['score'][0]}-{s['score'][1]}",
         "confiance_score": None if np.isnan(r["conf"]) else round(r["conf"], 4),
-        "niveau": r["level"], "top3": " | ".join(f"{a} ({b:.3f})" for a, b in r["top3"]),
+        "niveau": r["level"], "matchs_recents_min": r["n_min"],
+        "top3": " | ".join(f"{a} ({b:.3f})" for a, b in r["top3"]),
         "p_plus25": round(float(s["p_o25"]), 4), "p_gg": round(float(s["p_gg"]), 4),
         "buts_dom": int(r["hg"]) if is_played(r) else None,
         "buts_ext": int(r["ag"]) if is_played(r) else None,
