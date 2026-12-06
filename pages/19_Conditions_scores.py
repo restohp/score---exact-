@@ -15,9 +15,13 @@ st.caption(
     "et tes listes du jour téléchargées (peu de matchs au début, mais ce sont tes vrais pronostics)."
 )
 
+MIN_HIST = 10  # même seuil que « Liste du jour » : matchs récents minimum par équipe
 
+
+# ------------------------------------------------------------------ données
 @st.cache_data(ttl=86400, show_spinner=False)
 def oos_for(code, test_frac=0.4, block_days=60, min_train=600):
+    """Rejeu du passé : le modèle ne voit jamais le match qu'il prédit."""
     df = tc.load_full(code, n_seasons=5)
     d = df.sort_values("Date").reset_index(drop=True)
     start = max(min_train, int(len(d) * (1 - test_frac)))
@@ -28,7 +32,10 @@ def oos_for(code, test_frac=0.4, block_days=60, min_train=600):
         test = d[(d["Date"] >= a) & (d["Date"] < b)]
         if test.empty:
             continue
-        m = tc.DixonColesTuned(*tc.DEFAULT).fit(d[d["Date"] < a], ref_date=a)
+        train = d[d["Date"] < a]
+        m = tc.DixonColesTuned(*tc.DEFAULT).fit(train, ref_date=a)
+        recent = train[train["Date"] >= a - pd.Timedelta(days=365)]
+        cnt = pd.concat([recent["HomeTeam"], recent["AwayTeam"]]).value_counts()
         for t in test.itertuples():
             if t.HomeTeam not in m.idx or t.AwayTeam not in m.idx:
                 continue
@@ -43,6 +50,8 @@ def oos_for(code, test_frac=0.4, block_days=60, min_train=600):
             real = (int(t.FTHG), int(t.FTAG))
             rows.append({
                 "Championnat": code, "Date": t.Date, "pred": f"{ci}-{cj}",
+                "Domicile": t.HomeTeam, "Exterieur": t.AwayTeam, "reel": f"{real[0]}-{real[1]}",
+                "n_dom": int(cnt.get(t.HomeTeam, 0)), "n_ext": int(cnt.get(t.AwayTeam, 0)),
                 "p_cons": float(M[ci, cj]), "hit_cons": int((ci, cj) == real),
                 "p_top3": float(flat[:3].sum()),
                 "hit_top3": int(min(real[0], M.shape[0] - 1) * M.shape[1] + min(real[1], M.shape[1] - 1) in top3),
@@ -53,6 +62,7 @@ def oos_for(code, test_frac=0.4, block_days=60, min_train=600):
     return pd.DataFrame(rows)
 
 
+# ------------------------------------------------------------------ affichage
 def show_analysis(R, key):
     R = cn.add_buckets(R)
     n = len(R)
@@ -117,55 +127,29 @@ def show_analysis(R, key):
                        file_name="conditions_par_championnat.csv", mime="text/csv", key=f"dl_{key}",
                        use_container_width=True)
 
-    st.info(
-        "À savoir pour bien lire ces tableaux : les conditions sont liées entre elles. Un match fermé "
-        "(-2,5, NG) a peu de scores possibles (0-0, 1-0, 0-1, 1-1), donc chacun a plus de chances de "
-        "tomber. Un match ouvert répartit ses probabilités sur beaucoup de scores. C'est pourquoi le score "
-        "exact tombe plus souvent dans les matchs fermés : ce n'est pas un défaut du modèle, c'est la "
-        "mécanique du football. Ces résultats décrivent le passé et ne garantissent rien.")
-
-
-tab1, tab2 = st.tabs(["Rejeu du passé", "Mes listes du jour (CSV)"])
-
-with tab1:
-    defaults = [c for c in ("E0", "D1", "SP1", "I1", "F1") if c in LEAGUES]
-    codes = st.multiselect("Championnats", list(LEAGUES), default=defaults,
-                           format_func=lambda c: f"{LEAGUES[c]} ({c})", key="cd_codes")
-    if st.button("Lancer l'analyse", type="primary", use_container_width=True, key="cd_go"):
-        st.session_state["cd_run"] = list(codes)
-    run = st.session_state.get("cd_run")
-    if not run:
-        st.info("Choisis des championnats puis touche « Lancer l'analyse » (environ 1 minute par "
-                "championnat la première fois, instantané ensuite).")
-    else:
-        parts, bar = [], st.progress(0.0, text="Rejeu du passé...")
-        for i, code in enumerate(run):
-            try:
-                parts.append(oos_for(code))
-            except Exception as exc:
-                st.warning(f"{LEAGUES[code]} : ignoré ({exc}).")
-            bar.progress((i + 1) / len(run))
-        bar.empty()
-        parts = [p for p in parts if not p.empty]
-        if not parts:
-            st.error("Aucune donnée exploitable.")
+    if {"Domicile", "n_dom", "n_ext"}.issubset(R.columns):
+        st.subheader("6. Scores annoncés avec une probabilité anormalement haute")
+        thr = st.slider("Probabilité du score annoncé à partir de (%)", 20, 50, 25,
+                        key=f"thr_{key}") / 100
+        A = R[R["p_cons"] >= thr]
+        if A.empty:
+            st.info("Aucun match au-dessus de ce seuil.")
         else:
-            show_analysis(pd.concat(parts, ignore_index=True), "past")
-
-with tab2:
-    st.write("Charge les fichiers CSV téléchargés depuis « Liste du jour » **après** les matchs, pour que "
-             "les vrais scores y figurent. Plusieurs fichiers possibles ; un match en double n'est compté "
-             "qu'une fois (la version la plus récente).")
-    ups = st.file_uploader("Fichiers CSV", type=["csv"], accept_multiple_files=True, key="cd_up")
-    if ups:
-        try:
-            frames = [pd.read_csv(u) for u in ups]
-            R2 = cn.from_daily_csv(frames)
-            if R2.empty:
-                st.info("Aucun match joué dans ces fichiers (les vrais scores sont vides).")
-            else:
-                show_analysis(R2, "daily")
-        except Exception as exc:
-            st.error(f"Fichiers illisibles ({exc}). Utilise les CSV de « Liste du jour ».")
-    else:
-        st.info("Aucun fichier chargé.")
+            a1, a2, a3 = st.columns(3)
+            a1.metric("Matchs concernés", len(A))
+            a2.metric("Probabilité donnée (moyenne)", f"{A['p_cons'].mean():.1%}")
+            a3.metric("Réellement tombés", f"{A['hit_cons'].mean():.1%}")
+            B = A.assign(Historique=np.where(np.minimum(A["n_dom"], A["n_ext"]) < MIN_HIST,
+                                             f"une équipe avec peu de matchs (< {MIN_HIST} sur 1 an)",
+                                             "historique normal"))
+            g = B.groupby("Historique").agg(Matchs=("hit_cons", "size"), Annoncé=("p_cons", "mean"),
+                                            Réel=("hit_cons", "mean")).reset_index()
+            g["Annoncé"] = g["Annoncé"].map(lambda v: f"{v:.1%}")
+            g["Réel"] = g["Réel"].map(lambda v: f"{v:.1%}")
+            st.dataframe(g, hide_index=True, use_container_width=True)
+            ex = A.sort_values("p_cons", ascending=False).head(20)[
+                ["Date", "Championnat", "Domicile", "Exterieur", "pred", "p_cons", "reel", "n_dom", "n_ext"]].copy()
+            ex["Date"] = pd.to_datetime(ex["Date"]).dt.strftime("%d/%m/%Y")
+            ex["p_cons"] = ex["p_cons"].map(lambda v: f"{v:.0%}")
+            ex.columns = ["Date", "Champ.", "Domicile", "Extérieur", "Annoncé", "Probabilité", "Réel",
+                          "Matchs dom. (1 an)", "Matchs ext. (1 an)"]
