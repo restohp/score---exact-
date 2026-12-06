@@ -153,3 +153,85 @@ def show_analysis(R, key):
             ex["p_cons"] = ex["p_cons"].map(lambda v: f"{v:.0%}")
             ex.columns = ["Date", "Champ.", "Domicile", "Extérieur", "Annoncé", "Probabilité", "Réel",
                           "Matchs dom. (1 an)", "Matchs ext. (1 an)"]
+            st.markdown("**Les 20 cas les plus extrêmes**")
+            st.dataframe(ex, hide_index=True, use_container_width=True)
+            st.caption("Si ces cas viennent surtout d'équipes avec peu de matchs récents (promues, ou "
+                       "championnat à peine commencé), le modèle manque de données. "
+                       "« Liste du jour » les met à part (niveau « Peu de données »).")
+
+    st.info(
+        "À savoir pour bien lire ces tableaux : les conditions sont liées entre elles. Un match fermé "
+        "(-2,5, NG) a peu de scores possibles (0-0, 1-0, 0-1, 1-1), donc chacun a plus de chances de "
+        "tomber. Un match ouvert répartit ses probabilités sur beaucoup de scores. C'est pourquoi le score "
+        "exact tombe plus souvent dans les matchs fermés : ce n'est pas un défaut du modèle, c'est la "
+        "mécanique du football. Ces résultats décrivent le passé et ne garantissent rien.")
+
+
+# ------------------------------------------------------------------ onglets
+tab1, tab2 = st.tabs(["Rejeu du passé", "Mes listes du jour (CSV)"])
+
+with tab1:
+    defaults = [c for c in ("E0", "D1", "SP1", "I1", "F1") if c in LEAGUES]
+    codes = st.multiselect("Championnats", list(LEAGUES), default=defaults,
+                           format_func=lambda c: f"{LEAGUES[c]} ({c})", key="cd_codes")
+    excl = st.checkbox(f"Écarter les matchs « peu de données » (une équipe a moins de {MIN_HIST} matchs "
+                       "sur l'année)", value=True, key="cd_excl")
+    if st.button("Lancer l'analyse", type="primary", use_container_width=True, key="cd_go"):
+        st.session_state["cd_run"] = list(codes)
+    run = st.session_state.get("cd_run")
+    if not run:
+        st.info("Choisis des championnats puis touche « Lancer l'analyse » (environ 1 minute par "
+                "championnat la première fois, instantané ensuite).")
+    else:
+        parts, bar = [], st.progress(0.0, text="Rejeu du passé...")
+        for i, code in enumerate(run):
+            try:
+                parts.append(oos_for(code))
+            except Exception as exc:
+                st.warning(f"{LEAGUES[code]} : ignoré ({exc}).")
+            bar.progress((i + 1) / len(run))
+        bar.empty()
+        parts = [p for p in parts if not p.empty]
+        if not parts:
+            st.error("Aucune donnée exploitable.")
+        else:
+            R = pd.concat(parts, ignore_index=True)
+            if excl:
+                keep = np.minimum(R["n_dom"], R["n_ext"]) >= MIN_HIST
+                st.caption(f"{int((~keep).sum())} match(s) écarté(s) sur {len(R)} (peu de données).")
+                R = R[keep].reset_index(drop=True)
+            if R.empty:
+                st.error("Plus aucun match après filtrage.")
+            else:
+                show_analysis(R, "past")
+
+with tab2:
+    st.write("Charge les fichiers CSV téléchargés depuis « Liste du jour » **après** les matchs, pour que "
+             "les vrais scores y figurent. Plusieurs fichiers possibles ; un match en double n'est compté "
+             "qu'une fois (la version la plus récente).")
+    # pas de type= : sur Android le sélecteur grise sinon les fichiers téléchargés
+    ups = st.file_uploader("Fichiers liste_du_jour (CSV)", accept_multiple_files=True, key="cd_up")
+    if ups:
+        frames, bad = [], []
+        for u in ups:
+            try:
+                frames.append(pd.read_csv(u))
+            except Exception:
+                bad.append(u.name)
+        if bad:
+            st.warning("Ignorés (pas des CSV lisibles) : " + ", ".join(bad))
+        if not frames:
+            st.error("Aucun fichier lisible. Utilise les CSV de « Liste du jour ».")
+        else:
+            try:
+                R2 = cn.from_daily_csv(frames)
+            except Exception as exc:
+                st.error(f"Fichiers incompatibles ({exc}). Utilise les CSV de « Liste du jour ».")
+                R2 = None
+            if R2 is not None:
+                if R2.empty:
+                    st.info("Aucun match joué dans ces fichiers (les vrais scores sont vides).")
+                else:
+                    show_analysis(R2, "daily")
+    else:
+        st.info("Aucun fichier chargé.")
