@@ -77,36 +77,51 @@ st.download_button("Télécharger ma sauvegarde", data=sc.to_csv(store),
 # ---------------------------------------------------------------------- ajout
 st.divider()
 st.subheader("2. Ajouter les pronostics d'un jour")
-code = st.selectbox("Championnat", list(LEAGUES), index=list(LEAGUES).index("E0"),
-                    format_func=lambda c: f"{LEAGUES[c]} ({c})", key="suivi_code")
+codes_sel = st.multiselect("Championnats", list(LEAGUES), default=list(LEAGUES),
+                           format_func=lambda c: f"{LEAGUES[c]} ({c})", key="suivi_codes")
 day = st.date_input("Jour des matchs", value=today.date(), format="DD/MM/YYYY", key="suivi_day")
+st.caption("Tous les championnats sont cochés par défaut. Le modèle pro met 2 à 5 minutes par championnat "
+           "la première fois (le résultat est ensuite gardé 12 h) : retire ceux qui n'ont pas de match "
+           "ce jour-là pour aller plus vite.")
 if st.button("Charger les matchs et le modèle pro", type="primary", use_container_width=True,
              key="suivi_load"):
-    try:
-        with st.spinner("Le modèle pro se prépare (2 à 5 minutes la première fois)..."):
-            rows = model_rows(code, pd.Timestamp(day))
-        st.session_state["suivi_draft"] = {"code": code, "day": str(day), "rows": rows}
-    except Exception as exc:
-        st.error(f"Impossible de charger les matchs ({exc}).")
+    all_rows, failed = [], []
+    bar = st.progress(0.0, text="Le modèle pro se prépare...")
+    for i, c in enumerate(codes_sel):
+        bar.progress(i / max(1, len(codes_sel)), text=f"{LEAGUES[c]} ({i + 1}/{len(codes_sel)})")
+        try:
+            for r in model_rows(c, pd.Timestamp(day)):
+                r["_code"] = c
+                r["Champ."] = c
+                all_rows.append(r)
+        except Exception as exc:
+            failed.append(f"{LEAGUES[c]} ({exc})")
+    bar.empty()
+    st.session_state["suivi_draft"] = {"day": str(day), "rows": all_rows}
+    st.session_state.pop("suivi_editor", None)
+    if failed:
+        st.warning("Non chargés : " + " ; ".join(failed))
 
 draft = st.session_state.get("suivi_draft")
 if draft:
     if not draft["rows"]:
-        st.info("Aucun match ce jour-là pour ce championnat.")
+        st.info("Aucun match ce jour-là pour ces championnats.")
     else:
-        st.caption(f"{LEAGUES[draft['code']]}, {draft['day']}. Écris le score annoncé par chaque "
+        st.caption(f"{len(draft['rows'])} match(s) le {draft['day']}. Écris le score annoncé par chaque "
                    "source, par exemple 2-1. Laisse vide si la source n'a rien annoncé.")
-        table = pd.DataFrame([{k: v for k, v in r.items() if k != "_p"} for r in draft["rows"]])
+        table = pd.DataFrame([{k: v for k, v in r.items() if not k.startswith("_")} for r in draft["rows"]])
+        table = table[["Champ.", "Domicile", "Extérieur", "Modèle pro",
+                       "Forebet", "Soccer-Vista", "Score Analyse", "BetScore"]]
         edited = st.data_editor(
             table, hide_index=True, use_container_width=True, key="suivi_editor",
-            disabled=["Domicile", "Extérieur", "Modèle pro"],
+            disabled=["Champ.", "Domicile", "Extérieur", "Modèle pro"],
             column_config={c: st.column_config.TextColumn(c, help="ex : 2-1")
                            for c in ["Forebet", "Soccer-Vista", "Score Analyse", "BetScore"]})
         if st.button("Enregistrer ces pronostics", use_container_width=True, key="suivi_save"):
             new = []
             for (_, e), r in zip(edited.iterrows(), draft["rows"]):
                 p = r["_p"]
-                new.append({"date": draft["day"], "league": draft["code"], "home": e["Domicile"],
+                new.append({"date": draft["day"], "league": r["_code"], "home": e["Domicile"],
                             "away": e["Extérieur"], "model": e["Modèle pro"],
                             "forebet": e["Forebet"], "soccervista": e["Soccer-Vista"],
                             "scoreanalyse": e["Score Analyse"], "betscore": e["BetScore"],
