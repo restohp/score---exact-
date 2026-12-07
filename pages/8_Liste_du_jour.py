@@ -42,12 +42,12 @@ st.caption(
 DEFAULT_CODES = ["E0", "SP1", "D1", "I1", "F1"]
 T_HIGH, T_MID = 0.14, 0.11          # seuils de confiance du score (test sur 3004 matchs)
 MIN_HIST = 10                       # matchs récents minimum par équipe (1 an) pour croire le score
-LEVELS = ["Fort", "Moyen", "Faible", "Peu de données"]
+LEVELS = ["Fort", "Moyen", "Faible", "Autres"]
 LEVEL_HELP = {"Fort": f"score prévu à {T_HIGH:.0%} ou plus",
               "Moyen": f"score prévu entre {T_MID:.0%} et {T_HIGH:.0%}",
               "Faible": f"score prévu sous {T_MID:.0%}",
-              "Peu de données": f"une équipe a moins de {MIN_HIST} matchs sur l'année : "
-                                "le modèle est trop sûr de lui, score non fiable"}
+              "Autres": f"une équipe a moins de {MIN_HIST} matchs sur l'année (score non fiable) "
+                        "ou prévision impossible : on les montre quand même"}
 today = pd.Timestamp.today().normalize()
 
 
@@ -88,7 +88,7 @@ def score_conf(m, score):
 
 def level_of(conf, low_hist):
     if low_hist:
-        return "Peu de données"
+        return "Autres"
     if conf is None or np.isnan(conf):
         return "Faible"
     if conf >= T_HIGH:
@@ -127,16 +127,31 @@ with st.spinner("Simulation des matchs (le premier chargement peut durer 1 à 2 
             model = model_for(code, str(cc.cutoff_for(df, day_ts).date()))
             cnt = recent_counts(df, day_ts)
             r, _ = cc.collect(code, df, fixtures_df, model, day_ts, day_ts)
+            r = list(r)
+            # matchs du jour déjà joués et absents de la liste des matchs à venir
+            have = {(x["home"], x["away"]) for x in r}
+            played_day = df[(df["Date"].dt.normalize() == day_ts)].dropna(subset=["FTHG", "FTAG"])
+            for t in played_day.itertuples():
+                if (t.HomeTeam, t.AwayTeam) in have:
+                    continue
+                hg, ag = int(t.FTHG), int(t.FTAG)
+                r.append({"ligue": LEAGUES[code], "home": t.HomeTeam, "away": t.AwayTeam,
+                          "hg": hg, "ag": ag, "result": 0 if hg > ag else (1 if hg == ag else 2),
+                          "odds": None})
             for x in r:
-                m = model.score_matrix(x["home"], x["away"])
-                x["sim"] = sc.predict_row(m, n=n_sim, seed=42)
-                try:
-                    x["conf"], x["top3"] = score_conf(m, x["sim"]["score"])
-                except Exception:
-                    x["conf"], x["top3"] = float("nan"), []
                 x["n_min"] = int(min(cnt.get(x["home"], 0), cnt.get(x["away"], 0)))
                 x["low_hist"] = x["n_min"] < MIN_HIST
-                x["level"] = level_of(x["conf"], x["low_hist"])
+                try:
+                    m = model.score_matrix(x["home"], x["away"])
+                    x["sim"] = sc.predict_row(m, n=n_sim, seed=42)
+                    try:
+                        x["conf"], x["top3"] = score_conf(m, x["sim"]["score"])
+                    except Exception:
+                        x["conf"], x["top3"] = float("nan"), []
+                    x["level"] = level_of(x["conf"], x["low_hist"])
+                except Exception:
+                    x["sim"], x["conf"], x["top3"] = None, float("nan"), []
+                    x["level"] = "Autres"
             rows += r
         except Exception as exc:
             failed.append(f"{LEAGUES[code]} ({exc})")
@@ -175,6 +190,13 @@ st.markdown(CSS, unsafe_allow_html=True)
 
 def row_html(r):
     s = r["sim"]
+    if s is None:
+        played0 = r["hg"] is not None
+        sc0 = f"{r['hg']}-{r['ag']}" if played0 else "-"
+        return (f'<div class="mrow"><div class="tm"><div class="lg">{html.escape(r["ligue"])}</div>'
+                f'<div class="nm">{html.escape(r["home"])}</div><div class="nm">{html.escape(r["away"])}</div>'
+                f'<div class="sub"><span class="warn">⚠ prévision impossible (équipe inconnue du modèle)</span></div></div>'
+                f'<div class="bd"><div class="badge">?</div><div class="sc">{sc0}</div></div></div>')
     p = [int(round(v * 100)) for v in s["p"]]
     pick = s["pick"]
     pr = "".join(f"<b>{v}</b>" if k == pick else f"<span>{v}</span>" for k, v in enumerate(p))
@@ -219,15 +241,15 @@ def is_played(r):
 
 
 def exact_ok(r):
-    return is_played(r) and (int(r["hg"]), int(r["ag"])) == (int(r["sim"]["score"][0]), int(r["sim"]["score"][1]))
+    return is_played(r) and r["sim"] is not None and (int(r["hg"]), int(r["ag"])) == (int(r["sim"]["score"][0]), int(r["sim"]["score"][1]))
 
 
 def top3_ok(r):
-    return is_played(r) and f"{int(r['hg'])}-{int(r['ag'])}" in [s_ for s_, _ in r["top3"]]
+    return is_played(r) and r["sim"] is not None and f"{int(r['hg'])}-{int(r['ag'])}" in [s_ for s_, _ in r["top3"]]
 
 
 def res_ok(r):
-    return is_played(r) and r["result"] == r["sim"]["pick"]
+    return is_played(r) and r["sim"] is not None and r["result"] == r["sim"]["pick"]
 
 
 # ---------------------------------------------------------------- filtres
@@ -236,7 +258,7 @@ f1, f2 = st.columns(2)
 statut = f1.radio("Afficher", ["Tous", "À venir", "Joués"], horizontal=True, key="lst_statut")
 ordre = f2.radio("Ordre", ["Par niveau de confiance", "Par championnat"], horizontal=True,
                  key="lst_ordre2")
-niveaux = st.multiselect("Niveaux de confiance à garder", LEVELS, default=["Fort", "Moyen", "Faible"],
+niveaux = st.multiselect("Niveaux de confiance à garder", LEVELS, default=LEVELS,
                          key="lst_niv2")
 with st.expander("Filtres avancés"):
     fav_min = st.slider("Probabilité du favori au moins (%)", 0, 80, 0, key="lst_fav")
@@ -246,20 +268,24 @@ with st.expander("Filtres avancés"):
     ligues_sel = st.multiselect("Seulement ces championnats", ligues_dispo, default=ligues_dispo,
                                 key="lst_lig")
 
+def passes_adv(r):
+    if not (fav_min or o25_min or gg_min):
+        return True
+    if r["sim"] is None:
+        return False
+    return (max(r["sim"]["p"]) * 100 >= fav_min and r["sim"]["p_o25"] * 100 >= o25_min
+            and r["sim"]["p_gg"] * 100 >= gg_min)
+
+
 shown = [r for r in rows
          if (statut == "Tous" or (statut == "Joués") == is_played(r))
-         and r["level"] in niveaux
-         and max(r["sim"]["p"]) * 100 >= fav_min
-         and r["sim"]["p_o25"] * 100 >= o25_min
-         and r["sim"]["p_gg"] * 100 >= gg_min
-         and r["ligue"] in ligues_sel]
+         and r["level"] in niveaux and passes_adv(r) and r["ligue"] in ligues_sel]
 
-n_low = sum(1 for r in rows if r["low_hist"])
+n_low = sum(1 for r in rows if r["level"] == "Autres")
 if n_low:
-    st.caption(f"{n_low} match(s) du jour mis à part (« Peu de données ») : une équipe a moins de "
-               f"{MIN_HIST} matchs sur l'année, souvent une équipe promue ou relégué. Dans ces cas le "
-               "modèle donne des probabilités de score absurdes (jusqu'à 90 %) ; le score exact n'y est "
-               "pas fiable. Coche « Peu de données » dans les niveaux pour les voir quand même.")
+    st.caption(f"{n_low} match(s) dans « Autres » : une équipe a moins de {MIN_HIST} matchs sur l'année "
+               "(souvent promue ou relégué) ou la prévision est impossible. Le modèle peut y donner des "
+               "probabilités de score absurdes : ne te fie pas à leur score exact.")
 
 # ---------------------------------------------------------------- bilan des matchs joués
 played = [r for r in rows if is_played(r)]
@@ -307,6 +333,12 @@ st.divider()
 export = []
 for r in rows:
     s = r["sim"]
+    if s is None:
+        export.append({"date": str(day_ts.date()), "ligue": r["ligue"], "domicile": r["home"],
+                       "exterieur": r["away"], "niveau": "Autres", "matchs_recents_min": r["n_min"],
+                       "buts_dom": int(r["hg"]) if is_played(r) else None,
+                       "buts_ext": int(r["ag"]) if is_played(r) else None})
+        continue
     export.append({
         "date": str(day_ts.date()), "ligue": r["ligue"], "domicile": r["home"], "exterieur": r["away"],
         "p1": round(float(s["p"][0]), 4), "pN": round(float(s["p"][1]), 4), "p2": round(float(s["p"][2]), 4),
