@@ -181,7 +181,7 @@ def oos_lineup(df, block_days=60, min_train=400, test_frac=0.6, lam=5.0):
             rows.append({"Date": d["Date"].iloc[i], "block": a, "M": -np.log(max(pm[i, y[i]], 1e-12)),
                          "ML": -np.log(max(pl[j, y[i]], 1e-12))})
     res = pd.DataFrame(rows)
-    res.attrs["beta"] = np.mean(betas, axis=0) if betas else np.array([np.nan, np.nan])
+    res.attrs["beta"] = np.mean(betas, axis=0).tolist() if betas else [float("nan"), float("nan")]
     return res
 
 
