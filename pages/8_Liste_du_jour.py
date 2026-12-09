@@ -31,6 +31,13 @@ import sim_core as sc
 from dixon_coles import LEAGUES
 from fixtures import load_fixtures
 
+try:
+    import mix_core as mc
+    import shots_core as sh
+    MIX_OK = True
+except Exception:      # fichiers mix_core.py / shots_core.py absents : on garde l'ancien moteur
+    MIX_OK = False
+
 st.title("📋 Liste du jour")
 st.caption(
     "Tous les matchs du jour avec les probabilités 1 / N / 2, le pronostic, le score prévu, sa "
@@ -56,9 +63,20 @@ def history(code):
     return dc.load_league(code, n_seasons=4)
 
 
+@st.cache_data(ttl=43200, show_spinner=False)
+def shots(code):
+    return sh.load_shots(code, 4)
+
+
 @st.cache_resource(show_spinner=False)
-def model_for(code, cutoff_key):
-    return cc.fit_before(history(code), pd.Timestamp(cutoff_key))
+def model_for(code, cutoff_key, mix=False):
+    base = cc.fit_before(history(code), pd.Timestamp(cutoff_key))
+    if not (mix and MIX_OK):
+        return base
+    try:
+        return mc.build(code, base, pd.Timestamp(cutoff_key), shots=shots(code))
+    except Exception:
+        return base
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -104,27 +122,35 @@ with st.form("liste"):
                                format_func=lambda c: LEAGUES[c], key="lst_codes")
     n_sim = st.select_slider("Matchs simulés par rencontre", options=[2000, 5000, 10000, 20000],
                              value=10000, key="lst_n")
+    mix = st.checkbox("Moteur amélioré : ajouter les xG simplifiés (tirs)", value=MIX_OK, disabled=not MIX_OK,
+                      key="lst_mix",
+                      help="Moyenne du modèle actuel et du même modèle appris sur des xG estimés à partir des "
+                           "tirs cadrés. Meilleur que l'ancien moteur sur le 1/N/2, le plus/moins de 2,5 buts, "
+                           "les deux équipes marquent et le score exact (test sur 7 775 matchs passés). "
+                           "Il ne bat pas le marché. Décoche pour revenir à l'ancien moteur.")
     go = st.form_submit_button("Afficher la liste", use_container_width=True)
 
 if go:
     d = day[0] if isinstance(day, (tuple, list)) and day else day
-    st.session_state["lst_params"] = (pd.Timestamp(d), tuple(codes_sel), int(n_sim))
-elif "lst_params" not in st.session_state:
-    st.session_state["lst_params"] = (today, tuple(DEFAULT_CODES), 10000)
+    st.session_state["lst_params"] = (pd.Timestamp(d), tuple(codes_sel), int(n_sim), bool(mix))
+elif "lst_params" not in st.session_state or len(st.session_state["lst_params"]) != 4:
+    st.session_state["lst_params"] = (today, tuple(DEFAULT_CODES), 10000, MIX_OK)
 
-day_ts, codes, n_sim = st.session_state["lst_params"]
+day_ts, codes, n_sim, use_mix = st.session_state["lst_params"]
 st.markdown(f"**{cc.fr_date(day_ts)}**")
 if not codes:
     st.info("Choisis au moins un championnat.")
     st.stop()
 
 fixtures_df = upcoming()
-rows, failed = [], []
+rows, failed, no_mix = [], [], []
 with st.spinner("Simulation des matchs (le premier chargement peut durer 1 à 2 minutes)..."):
     for code in codes:
         try:
             df = history(code)
-            model = model_for(code, str(cc.cutoff_for(df, day_ts).date()))
+            model = model_for(code, str(cc.cutoff_for(df, day_ts).date()), use_mix)
+            if use_mix and not getattr(model, "mixed", False):
+                no_mix.append(LEAGUES[code])
             cnt = recent_counts(df, day_ts)
             r, _ = cc.collect(code, df, fixtures_df, model, day_ts, day_ts)
             r = list(r)
@@ -158,6 +184,11 @@ with st.spinner("Simulation des matchs (le premier chargement peut durer 1 à 2 
 
 if failed:
     st.caption("Non chargés : " + " ; ".join(failed))
+if use_mix and MIX_OK:
+    st.caption("Moteur : modèle actuel + xG simplifiés (tirs)."
+               + (" Ancien moteur seul pour : " + ", ".join(no_mix) + " (pas de données de tirs)." if no_mix else ""))
+else:
+    st.caption("Moteur : ancien (buts seulement).")
 if not rows:
     st.info("Aucun match ce jour-là pour ces championnats. Les matchs à venir ne couvrent "
             "qu'une à deux semaines, et les coupes ne sont pas dans les fichiers gratuits.")
