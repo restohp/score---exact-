@@ -1,3 +1,4 @@
+import re
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -29,6 +30,13 @@ MAXG = 8
 
 
 # ---------- données ----------
+def lire_csv(url):
+    df = pd.read_csv(url, encoding="latin-1", on_bad_lines="skip")
+    # supprime BOM et caractères invisibles dans les noms de colonnes
+    df.columns = [re.sub(r"[^A-Za-z0-9_<>.]", "", str(c)) for c in df.columns]
+    return df
+
+
 def saisons(n=3):
     t = datetime.now(timezone.utc)
     y = t.year if t.month >= 8 else t.year - 1
@@ -40,8 +48,7 @@ def historique(code):
     frames = []
     for s in saisons():
         try:
-            d = pd.read_csv(URL_HIST.format(s=s, c=code),
-                            encoding="latin-1", on_bad_lines="skip")
+            d = lire_csv(URL_HIST.format(s=s, c=code))
             frames.append(d[["Date", "HomeTeam", "AwayTeam", "FTHG", "FTAG"]].dropna())
         except Exception:
             pass
@@ -54,7 +61,9 @@ def historique(code):
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def charger_fixtures():
-    df = pd.read_csv(URL_FIX, encoding="latin-1", on_bad_lines="skip")
+    df = lire_csv(URL_FIX)
+    if "Div" not in df.columns:
+        raise ValueError(f"Colonne Div absente. Colonnes reçues : {list(df.columns)[:12]}")
     df = df.dropna(subset=["Div", "HomeTeam", "AwayTeam", "Date"])
     df["Date"] = pd.to_datetime(df["Date"], dayfirst=True, errors="coerce")
     return df.dropna(subset=["Date"])
@@ -121,14 +130,12 @@ def predire(m, dom, ext):
     ai, di = m["idx"].get(dom), m["idx"].get(ext)
     if ai is None:
         inconnu.append(dom)
-    if ai is None or di is None:
-        pass
+    if di is None:
+        inconnu.append(ext)
     att_h = m["att"][ai] if ai is not None else 0.0
     def_h = m["de"][ai] if ai is not None else 0.0
     att_a = m["att"][di] if di is not None else 0.0
     def_a = m["de"][di] if di is not None else 0.0
-    if di is None:
-        inconnu.append(ext)
 
     lh = np.exp(m["mu"] + m["home"] + att_h - def_a)
     la = np.exp(m["mu"] + att_a - def_h)
